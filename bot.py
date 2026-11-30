@@ -2,10 +2,11 @@
 O'zbekcha <-> Italyancha tarjima boti.
 - Tilni avtomatik aniqlaydi (tugma yo'q)
 - Tarjimani ovozli xabar sifatida ham yuboradi
-- Bepul: Google Translate ochiq endpointi + Microsoft Edge TTS
+- Bepul: Google Translate ochiq endpointlari (zaxira: MyMemory) + Microsoft Edge TTS
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -29,18 +30,86 @@ VOICES = {
     "uz": "uz-UZ-MadinaNeural",
 }
 
-TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36"
+TIMEOUT = aiohttp.ClientTimeout(total=20)
 
 
-async def google_translate(session: aiohttp.ClientSession, text: str, target: str, source: str = "auto"):
-    """Tarjima qiladi va (tarjima, aniqlangan_til) qaytaradi."""
+async def _gtx(session, text, target, source):
+    """1-usul: translate.googleapis.com (client=gtx)."""
     params = {"client": "gtx", "sl": source, "tl": target, "dt": "t", "q": text}
-    async with session.get(TRANSLATE_URL, params=params, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+    async with session.get("https://translate.googleapis.com/translate_a/single",
+                           params=params, headers={"User-Agent": UA}, timeout=TIMEOUT) as resp:
         resp.raise_for_status()
         data = await resp.json(content_type=None)
     translated = "".join(part[0] for part in data[0] if part and part[0])
     detected = data[2] if len(data) > 2 else source
     return translated, detected
+
+
+async def _clients5(session, text, target, source):
+    """2-usul: clients5.google.com (Chrome kengaytmasi ishlatadigan manzil)."""
+    params = {"client": "dict-chrome-ex", "sl": source, "tl": target, "q": text}
+    async with session.get("https://clients5.google.com/translate_a/t",
+                           params=params, headers={"User-Agent": UA}, timeout=TIMEOUT) as resp:
+        resp.raise_for_status()
+        data = await resp.json(content_type=None)
+    item = data[0]
+    if isinstance(item, list):  # sl=auto: [["tarjima", "til"]]
+        return item[0], item[1]
+    return item, source         # aniq til: ["tarjima"]
+
+
+def _chunks(text: str, size: int = 450):
+    """Matnni gaplar bo'yicha kichik bo'laklarga bo'ladi (MyMemory limiti 500 belgi)."""
+    import re
+    parts, cur = [], ""
+    for sent in re.split(r"(?<=[.!?\n])\s+", text):
+        while len(sent) > size:
+            parts.append(sent[:size]); sent = sent[size:]
+        if len(cur) + len(sent) + 1 > size and cur:
+            parts.append(cur); cur = sent
+        else:
+            cur = f"{cur} {sent}".strip()
+    if cur:
+        parts.append(cur)
+    return parts
+
+
+async def _mymemory(session, text, target, source):
+    """3-usul: MyMemory (bepul, lekin tilni aniqlay olmaydi)."""
+    if source == "auto":
+        raise ValueError("MyMemory tilni aniqlay olmaydi")
+    out = []
+    for chunk in _chunks(text):
+        params = {"q": chunk, "langpair": f"{source}|{target}"}
+        async with session.get("https://api.mymemory.translated.net/get", params=params, timeout=TIMEOUT) as resp:
+            resp.raise_for_status()
+            data = await resp.json(content_type=None)
+        if int(data.get("responseStatus", 0)) != 200:
+            raise RuntimeError(f"MyMemory: {data.get('responseDetails')}")
+        out.append(html.unescape(data["responseData"]["translatedText"]))
+    return " ".join(out), source
+
+
+BACKENDS = [_gtx, _clients5, _mymemory]
+
+
+async def google_translate(session: aiohttp.ClientSession, text: str, target: str, source: str = "auto"):
+    """
+    Tarjima qiladi va (tarjima, aniqlangan_til) qaytaradi.
+    Bir usul ishlamasa (masalan server IP'si bloklangan bo'lsa), keyingisini sinaydi.
+    """
+    errors = []
+    for backend in BACKENDS:
+        try:
+            translated, detected = await backend(session, text, target, source)
+            if translated:
+                return translated, detected
+            errors.append(f"{backend.__name__}: bo'sh javob")
+        except Exception as e:
+            errors.append(f"{backend.__name__}: {type(e).__name__}: {e}")
+    log.error("Barcha tarjima usullari ishlamadi: %s", " | ".join(errors))
+    raise RuntimeError("translation failed")
 
 
 async def translate_auto(session: aiohttp.ClientSession, text: str):
@@ -53,7 +122,10 @@ async def translate_auto(session: aiohttp.ClientSession, text: str):
         translated, _ = await google_translate(session, text, "it", source="uz")
         return translated, "it"
 
-    translated, detected = await google_translate(session, text, "it")
+    try:
+        translated, detected = await google_translate(session, text, "it")
+    except Exception:
+        detected = None  # tilni aniqlab bo'lmadi -> pastdagi ikki yo'nalishli usul
     if detected == "uz":
         return translated, "it"
     if detected == "it":
