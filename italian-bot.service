@@ -1,0 +1,14 @@
+[Unit]
+Description=Italian <-> Uzbek translator Telegram bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=ubuntu
+WorkingDirectory=/home/ubuntu/italian_bot
+ExecStart=/home/ubuntu/italian_bot/.venv/bin/python bot.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

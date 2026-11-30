@@ -1,0 +1,4 @@
+aiogram>=3.13
+aiohttp
+edge-tts>=7.0
+python-dotenv
